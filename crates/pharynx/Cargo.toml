@@ -1,0 +1,20 @@
+[package]
+name = "pharynx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "tiny speech-to-text inference for nemo conformer-ctc and fastconformer tdt models, zero-copy and allocation-free per utterance"
+
+[dependencies]
+arrayvec.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+miette.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch.workspace = true
+
+[lints]
+workspace = true
