@@ -11,10 +11,12 @@ pub const HEADER_BYTES: usize = 76;
 pub const MAX_LAYERS: usize = 32;
 pub const MAX_KERNEL: usize = 255;
 pub const MAX_HEAD_DIM: usize = 256;
+pub const MAX_MODEL_WIDTH: usize = 4096;
 pub const MAX_DURATIONS: usize = 16;
 
 pub const SUB_CHUNK: usize = 8;
 pub const CTC_STRIP: usize = 16;
+pub const JOINT_BATCH: usize = 4;
 pub const GEMM_ROWS: usize = 8;
 pub const GEMM_COLS: usize = 64;
 pub const QUERIES_PER_THREAD: usize = 4;

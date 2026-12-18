@@ -1,10 +1,13 @@
-use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use arrayvec::ArrayVec;
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 
 const PANEL: usize = 64;
 const ROWS: usize = 2;
 const COLS: usize = 4;
 const TASKS_PER_THREAD: usize = 4;
+const BLOCK_ROWS: usize = 16;
+const MAX_GROUPS: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct Int8<'a> {
@@ -26,43 +29,96 @@ pub struct Product<'a> {
     pub k: usize,
 }
 
+trait Sink {
+    fn row(&mut self, r: usize) -> &mut [f32];
+}
+
+struct Flat<'y> {
+    y: &'y mut [f32],
+    ld: usize,
+}
+
+impl Sink for Flat<'_> {
+    fn row(&mut self, r: usize) -> &mut [f32] {
+        &mut self.y[r * self.ld..]
+    }
+}
+
+impl Sink for [&mut [f32]] {
+    fn row(&mut self, r: usize) -> &mut [f32] {
+        &mut *self[r]
+    }
+}
+
 impl<'a> Product<'a> {
     pub fn run(self, y: &mut [f32]) {
+        self.run_into(y, false);
+    }
+
+    pub fn accumulate(self, y: &mut [f32]) {
+        self.run_into(y, true);
+    }
+
+    fn run_into(self, y: &mut [f32], add: bool) {
         let n = self.w.s.len();
         let m = y.len() / n;
         if m == 1 {
-            y.par_chunks_mut(PANEL)
-                .enumerate()
-                .for_each(|(p, ys)| self.block((0, 1), (p * PANEL, p * PANEL + ys.len()), ys, n));
+            y.par_chunks_mut(PANEL).enumerate().for_each(|(p, ys)| {
+                self.block((0, 1), (p * PANEL, p * PANEL + ys.len()), &mut Flat { y: ys, ld: n }, add);
+            });
             return;
         }
-        let per = m.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD).next_multiple_of(ROWS);
-        y.par_chunks_mut(per * n)
-            .enumerate()
-            .for_each(|(b, ys)| self.block((b * per, b * per + ys.len() / n), (0, n), ys, n));
+        let tasks = rayon::current_num_threads() * TASKS_PER_THREAD;
+        let per = m.div_ceil(tasks).next_multiple_of(ROWS);
+        if per >= BLOCK_ROWS || tasks == TASKS_PER_THREAD {
+            y.par_chunks_mut(per * n).enumerate().for_each(|(b, ys)| {
+                self.block((b * per, b * per + ys.len() / n), (0, n), &mut Flat { y: ys, ld: n }, add);
+            });
+            return;
+        }
+        let blocks = m.div_ceil(BLOCK_ROWS);
+        let width = n.div_ceil(tasks.div_ceil(blocks).min(MAX_GROUPS)).next_multiple_of(COLS);
+        y.par_chunks_mut(BLOCK_ROWS * n).enumerate().for_each(|(b, block)| {
+            let mut groups: ArrayVec<ArrayVec<&mut [f32], BLOCK_ROWS>, MAX_GROUPS> =
+                (0..n.div_ceil(width)).map(|_| ArrayVec::new()).collect();
+            block
+                .chunks_mut(n)
+                .for_each(|row| row.chunks_mut(width).zip(groups.iter_mut()).for_each(|(c, g)| g.push(c)));
+            let r0 = b * BLOCK_ROWS;
+            groups.par_iter_mut().enumerate().for_each(|(g, rows)| {
+                let c0 = g * width;
+                self.block((r0, r0 + rows.len()), (c0, c0 + rows[0].len()), rows.as_mut_slice(), add);
+            });
+        });
     }
 
     pub fn serial(self, y: &mut [f32]) {
         let n = self.w.s.len();
-        self.block((0, y.len() / n), (0, n), y, n);
+        self.block((0, y.len() / n), (0, n), &mut Flat { y, ld: n }, false);
     }
 
-    fn block(self, (r0, r1): (usize, usize), (c0, c1): (usize, usize), y: &mut [f32], ld: usize) {
+    fn block(self, (r0, r1): (usize, usize), (c0, c1): (usize, usize), out: &mut (impl Sink + ?Sized), add: bool) {
         (c0..c1).step_by(PANEL).for_each(|p| {
             let cols = (p, (p + PANEL).min(c1));
             let pairs = r0 + (r1 - r0) / ROWS * ROWS;
-            (r0..pairs).step_by(ROWS).for_each(|r| self.strip::<ROWS>(r, cols, y, (r0, c0, ld)));
-            (pairs..r1).for_each(|r| self.strip::<1>(r, cols, y, (r0, c0, ld)));
+            (r0..pairs).step_by(ROWS).for_each(|r| self.strip::<ROWS>(r, cols, out, (r0, c0, add)));
+            (pairs..r1).for_each(|r| self.strip::<1>(r, cols, out, (r0, c0, add)));
         });
     }
 
-    fn strip<const R: usize>(self, r: usize, (j0, j1): (usize, usize), y: &mut [f32], at: (usize, usize, usize)) {
+    fn strip<const R: usize>(
+        self,
+        r: usize,
+        (j0, j1): (usize, usize),
+        out: &mut (impl Sink + ?Sized),
+        at: (usize, usize, bool),
+    ) {
         let quads = j0 + (j1 - j0) / COLS * COLS;
-        (j0..quads)
-            .step_by(COLS)
-            .for_each(|j| self.store(r, j, tile::<R, COLS>(self.rows(self.x, r), self.rows(self.w, j), self.k), y, at));
+        (j0..quads).step_by(COLS).for_each(|j| {
+            self.store(r, j, tile::<R, COLS>(self.rows(self.x, r), self.rows(self.w, j), self.k), out, at);
+        });
         (quads..j1)
-            .for_each(|j| self.store(r, j, tile::<R, 1>(self.rows(self.x, r), self.rows(self.w, j), self.k), y, at));
+            .for_each(|j| self.store(r, j, tile::<R, 1>(self.rows(self.x, r), self.rows(self.w, j), self.k), out, at));
     }
 
     fn rows(self, m: Int8<'a>, first: usize) -> &'a [i8] {
@@ -74,8 +130,8 @@ impl<'a> Product<'a> {
         r: usize,
         j: usize,
         sums: [[i32; C]; R],
-        y: &mut [f32],
-        (r0, c0, ld): (usize, usize, usize),
+        out: &mut (impl Sink + ?Sized),
+        (r0, c0, add): (usize, usize, bool),
     ) {
         let mut ws = [0.0; C];
         ws.copy_from_slice(&self.w.s[j..][..C]);
@@ -86,7 +142,12 @@ impl<'a> Product<'a> {
         sums.iter().enumerate().for_each(|(i, row)| {
             let xs = self.x.s[r + i];
             let v: [f32; C] = std::array::from_fn(|c| row[c] as f32 * ws[c] * xs + b[c]);
-            y[(r + i - r0) * ld + j - c0..][..C].copy_from_slice(&v);
+            let dst = &mut out.row(r + i - r0)[j - c0..][..C];
+            if add {
+                dst.iter_mut().zip(&v).for_each(|(d, v)| *d += v);
+            } else {
+                dst.copy_from_slice(&v);
+            }
         });
     }
 }
@@ -147,11 +208,13 @@ fn tile<const R: usize, const C: usize>(x: &[i8], w: &[i8], k: usize) -> [[i32; 
 #[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
 fn tile<const R: usize, const C: usize>(x: &[i8], w: &[i8], k: usize) -> [[i32; C]; R] {
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            x[r * k..][..k].iter().zip(&w[c * k..][..k]).map(|(&x, &w)| i32::from(x) * i32::from(w)).sum()
-        })
-    })
+    std::array::from_fn(|r| std::array::from_fn(|c| dot(&x[r * k..][..k], &w[c * k..][..k])))
+}
+
+#[cfg(not(target_feature = "avx2"))]
+#[inline(never)]
+fn dot(x: &[i8], w: &[i8]) -> i32 {
+    x.iter().zip(w).map(|(&x, &w)| i32::from(i16::from(x) * i16::from(w))).sum()
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 
 use crate::config::{GEMM_COLS, GEMM_ROWS};
 use crate::error::{Error, Result};
-use crate::file::{Dtype, Name, Tensors, cast};
+use crate::file::{Dtype, Int4, Name, Tensors, cast};
 use crate::int8::{Int8, Product};
 use crate::ops::{dot, quantize_rows};
 
@@ -36,7 +37,13 @@ impl Quant<'_> {
         Quant { q: self.q, s: self.s }
     }
 
-    fn rows(&mut self, x: &[f32], k: usize) -> (&[i8], &[f32]) {
+    pub const fn split(&mut self, len: usize, rows: usize) -> (Quant<'_>, Quant<'_>) {
+        let (q, rest_q) = self.q.split_at_mut(len);
+        let (s, rest_s) = self.s.split_at_mut(rows);
+        (Quant { q, s }, Quant { q: rest_q, s: rest_s })
+    }
+
+    pub fn rows(&mut self, x: &[f32], k: usize) -> (&[i8], &[f32]) {
         let (q, s) = (&mut self.q[..x.len()], &mut self.s[..x.len() / k]);
         quantize_rows(x, k, q, s);
         (q, s)
@@ -54,10 +61,20 @@ impl<'a> Mat<'a> {
             Dtype::F32 => Weights::F32(cast(data)?),
             Dtype::F16 => Weights::F16(cast(data)?),
             Dtype::I8 => Weights::I8 { q: cast(data)?, s: cast(tensor.scales)?, group },
-            Dtype::Q4 => Weights::Q4 { p: data, s: cast(tensor.scales)?, group },
+            Dtype::Q4 => match tensor.unpacked {
+                Some((q, s)) => Weights::I8 { q, s, group: k },
+                None => Weights::Q4 { p: data, s: cast(tensor.scales)?, group },
+            },
             Dtype::Bytes => return Err(Error::Shape(name)),
         };
         Ok(Self { n, k, w })
+    }
+
+    pub const fn per_channel(&self) -> Option<Int8<'a>> {
+        match self.w {
+            Weights::I8 { q, s, group } if group == self.k => Some(Int8 { q, s }),
+            _ => None,
+        }
     }
 
     pub const fn is_quantized(&self) -> bool {
@@ -141,6 +158,10 @@ impl<'a> Mat<'a> {
 }
 
 impl<'a> Linear<'a> {
+    pub fn per_channel(&self) -> Option<(Int8<'a>, &'a [f32])> {
+        self.w.per_channel().map(|w| (w, self.b))
+    }
+
     pub fn load(t: &Tensors<'a>, prefix: Name, n: usize, k: usize) -> Result<Self> {
         Ok(Self { w: Mat::load(t, name!("{prefix}.w"), n, k)?, b: t.f32s(name!("{prefix}.b"), n)? })
     }
@@ -151,7 +172,15 @@ impl<'a> Linear<'a> {
 }
 
 fn dot_f16(x: &[f32], w: &[f16]) -> f32 {
-    x.iter().zip(w).map(|(x, w)| x * w.to_f32()).sum()
+    x.chunks(64)
+        .zip(w.chunks(64))
+        .map(|(x, w)| {
+            let mut wide = [0.0; 64];
+            let wide = &mut wide[..w.len()];
+            w.convert_to_f32_slice(wide);
+            dot(x, wide)
+        })
+        .sum()
 }
 
 fn dot_i8(x: &[i8], w: &[i8], s: &[f32], group: usize) -> f32 {
@@ -177,6 +206,44 @@ fn dot_q4(x: &[i8], p: &[u8], s: &[f16], group: usize) -> f32 {
             int as f32 * s.to_f32()
         })
         .sum()
+}
+
+pub fn unpack_int4(m: &Int4<'_>, q: &mut [i8], s: &mut [f32]) -> Result<()> {
+    let scales: &[f16] = cast(m.scales)?;
+    let groups = m.k / m.group;
+    q.chunks_exact_mut(m.k)
+        .zip(s.iter_mut())
+        .zip(m.packed.chunks_exact(m.k / 2).zip(scales.chunks_exact(groups)))
+        .for_each(|((q, s), (p, g))| {
+            *s = if m.group == m.k { nibbles(p, g[0], q) } else { int4_row(p, g, m.group, q) / 127.0 }
+        });
+    Ok(())
+}
+
+fn nibbles(p: &[u8], scale: f16, q: &mut [i8]) -> f32 {
+    q.as_chunks_mut::<2>().0.iter_mut().zip(p).for_each(|([lo, hi], &b)| (*lo, *hi) = (low(b), high(b)));
+    scale.to_f32()
+}
+
+fn int4_row(p: &[u8], scales: &[f16], group: usize, q: &mut [i8]) -> f32 {
+    let amax = p.chunks_exact(group / 2).zip(scales).fold(0.0_f32, |amax, (p, s)| {
+        let top = p.iter().map(|&b| low(b).unsigned_abs().max(high(b).unsigned_abs())).max().unwrap_or(0);
+        let v = (f32::from(top) * s.to_f32()).abs();
+        if v > amax { v } else { amax }
+    });
+    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    q.chunks_exact_mut(group).zip(p.chunks_exact(group / 2).zip(scales)).for_each(|(q, (p, s))| {
+        let s = s.to_f32();
+        let lut: [i8; 16] = std::array::from_fn(|u| {
+            let v = f32::from(low(u as u8)) * s * inv;
+            v.round_ties_even().clamp(-127.0, 127.0) as i8
+        });
+        q.as_chunks_mut::<2>().0.iter_mut().zip(p).for_each(|([lo, hi], &b)| {
+            *lo = lut[usize::from(b & 15)];
+            *hi = lut[usize::from(b >> 4)];
+        });
+    });
+    amax
 }
 
 const fn low(b: u8) -> i8 {

@@ -1,3 +1,5 @@
+mod live;
+
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Stdout, Write};
@@ -8,7 +10,9 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use pharynx::{Image, Model, Options, SAMPLE_RATE, Session, Text, read_wav, spans};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-const USAGE: &str = "usage: pharynx -m model.tstt [-t threads] [--ctc] [--attn-f32] [--chunk] [--chunk-s S] (-l list.tsv | file.wav ...)";
+use crate::live::Live;
+
+const USAGE: &str = "usage: pharynx [live | stream] -m model.tstt [-t threads] [--ctc] [--attn-f32] [--q4-grouped] [--chunk] [--chunk-s S] (-l list.tsv | file.wav ... | live: file.wav or - for 16 kHz s16le on stdin)";
 const DEFAULT_CHUNK_S: f32 = 20.0;
 
 struct Runner<'m, 'a> {
@@ -69,8 +73,10 @@ impl Runner<'_, '_> {
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
+    let mode = args.next_if(|a| a == "live" || a == "stream");
     let (mut model, mut list, mut threads, mut options, mut chunk) = (None, None, 1, Options::default(), None);
-    while let Some(flag) = args.next_if(|a| a.starts_with('-')) {
+    let mut grouped = false;
+    while let Some(flag) = args.next_if(|a| a.starts_with('-') && a != "-") {
         let mut value = || args.next().ok_or_else(|| miette!("{flag} needs a value\n{USAGE}"));
         match flag.as_str() {
             "-m" => model = Some(PathBuf::from(value()?)),
@@ -78,6 +84,7 @@ fn main() -> Result<()> {
             "-t" => threads = value()?.parse::<usize>().into_diagnostic().wrap_err("-t needs a thread count")?,
             "--ctc" => options.ctc = true,
             "--attn-f32" => options.f32_attention = true,
+            "--q4-grouped" => grouped = true,
             "--chunk" => chunk = chunk.or(Some(DEFAULT_CHUNK_S)),
             "--chunk-s" => chunk = Some(value()?.parse::<f32>().into_diagnostic().wrap_err("--chunk-s needs seconds")?),
             "--version" => {
@@ -93,8 +100,22 @@ fn main() -> Result<()> {
     }
     let start = Instant::now();
     let image = Image::read(&path).into_diagnostic().wrap_err_with(|| format!("cannot read {}", path.display()))?;
-    let model = Model::parse(image.bytes(), options)?;
+    let image = if grouped { image } else { image.unpack_int4()? };
+    let model = Model::parse(&image, options)?;
     let load = start.elapsed();
+    if let Some(mode) = mode {
+        let input = args.next().ok_or_else(|| miette!("{USAGE}"))?;
+        let pool = ThreadPoolBuilder::new().num_threads(threads.max(1)).build().into_diagnostic()?;
+        let start = Instant::now();
+        let seconds = if mode == "stream" {
+            live::stream(&model, &pool, &input)?
+        } else {
+            Live::new(&mut model.session(), &pool).run(&input)?
+        };
+        let compute = start.elapsed().as_secs_f64();
+        eprintln!("[pharynx] {mode}: {seconds:.2} s of audio in {compute:.3} s, model {model}");
+        return Ok(());
+    }
     let mut run = Runner {
         session: model.session(),
         pool: ThreadPoolBuilder::new().num_threads(threads.max(1)).build().into_diagnostic()?,

@@ -6,7 +6,7 @@ const GRAIN: usize = 1 << 14;
 
 #[inline]
 pub fn fma(a: f32, b: f32, c: f32) -> f32 {
-    if cfg!(target_feature = "fma") { a.mul_add(b, c) } else { a * b + c }
+    if cfg!(any(target_feature = "fma", target_arch = "aarch64")) { a.mul_add(b, c) } else { a * b + c }
 }
 
 pub fn fexp(x: f32) -> f32 {
@@ -63,7 +63,13 @@ pub fn relu(x: &mut [f32]) {
 }
 
 pub fn silu(x: &mut [f32]) {
-    x.par_chunks_mut(GRAIN).for_each(|c| c.iter_mut().for_each(|v| *v /= 1.0 + fexp(-*v)));
+    x.par_chunks_mut(GRAIN).for_each(silu_serial);
+}
+
+pub fn silu_serial(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v /= 1.0 + fexp(-*v);
+    }
 }
 
 pub fn glu(x: &[f32], d: usize, out: &mut [f32]) {
@@ -98,32 +104,47 @@ pub fn softmax_quantized(a: &mut [f32], q: &mut [i8]) -> f32 {
     scale
 }
 
-pub fn dwconv(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
+pub fn dwconv_row(x: &[f32], w: &[f32], b: &[f32], pad: usize, t: usize, o: &mut [f32]) {
     let c = b.len();
-    let (frames, pad) = (x.len() / c, (w.len() / c - 1) / 2);
-    debug_assert_eq!(out.len(), x.len());
-    out.par_chunks_mut(c).enumerate().for_each(|(t, o)| {
-        o.copy_from_slice(b);
-        w.chunks_exact(c)
-            .enumerate()
-            .filter_map(|(j, wj)| (t + j).checked_sub(pad).filter(|&s| s < frames).map(|s| (wj, &x[s * c..][..c])))
-            .for_each(|(wj, xs)| o.iter_mut().zip(wj.iter().zip(xs)).for_each(|(o, (w, x))| *o += w * x));
-    });
+    let frames = x.len() / c;
+    o.copy_from_slice(b);
+    w.chunks_exact(c)
+        .enumerate()
+        .filter_map(|(j, wj)| (t + j).checked_sub(pad).filter(|&s| s < frames).map(|s| (wj, &x[s * c..][..c])))
+        .for_each(|(wj, xs)| o.iter_mut().zip(wj.iter().zip(xs)).for_each(|(o, (w, x))| *o += w * x));
 }
 
 pub fn layer_norm(x: &[f32], d: usize, affine: Option<(&[f32], &[f32])>, out: &mut [f32]) {
     debug_assert_eq!(x.len() % d, 0);
-    out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| {
-        let n = r.len() as f32;
-        let mean = sum_by(r, |v| v) / n;
-        let inv = 1.0 / (sum_by(r, |v| (v - mean) * (v - mean)) / n + 1e-5).sqrt();
-        match affine {
-            Some((g, b)) => {
-                o.iter_mut().zip(r).zip(g.iter().zip(b)).for_each(|((o, v), (g, b))| *o = (v - mean) * inv * g + b);
-            }
-            None => o.iter_mut().zip(r).for_each(|(o, v)| *o = (v - mean) * inv),
+    out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| norm_row(r, affine, o));
+}
+
+pub fn layer_norm_quantized(
+    x: &[f32],
+    d: usize,
+    affine: Option<(&[f32], &[f32])>,
+    out: &mut [f32],
+    q: &mut [i8],
+    s: &mut [f32],
+) {
+    out.par_chunks_mut(d).zip(x.par_chunks(d)).zip(q.par_chunks_mut(d).zip(s.par_iter_mut())).for_each(
+        |((o, r), (q, s))| {
+            norm_row(r, affine, o);
+            *s = quantize(o, q);
+        },
+    );
+}
+
+pub fn norm_row(r: &[f32], affine: Option<(&[f32], &[f32])>, o: &mut [f32]) {
+    let n = r.len() as f32;
+    let mean = sum_by(r, |v| v) / n;
+    let inv = 1.0 / (sum_by(r, |v| (v - mean) * (v - mean)) / n + 1e-5).sqrt();
+    match affine {
+        Some((g, b)) => {
+            o.iter_mut().zip(r).zip(g.iter().zip(b)).for_each(|((o, v), (g, b))| *o = (v - mean) * inv * g + b);
         }
-    });
+        None => o.iter_mut().zip(r).for_each(|(o, v)| *o = (v - mean) * inv),
+    }
 }
 
 fn level(v: f32, inv: f32) -> i8 {

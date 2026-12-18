@@ -8,8 +8,10 @@ use crate::encoder::Layer;
 use crate::error::{Error, Result};
 use crate::file::Tensors;
 use crate::frontend::Frontend;
+use crate::image::Image;
 use crate::pass::Session;
-use crate::subsample::Subsampler;
+use crate::stream::Stream;
+use crate::subsample::{Padding, Subsampler};
 use crate::text::Vocab;
 
 #[derive(Clone, Copy, Default)]
@@ -67,8 +69,48 @@ impl Dims {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Streaming {
+    pub chunk: usize,
+    pub left: usize,
+    pub causal_conv: bool,
+    pub causal_subsampling: bool,
+    pub normalize: bool,
+}
+
+impl Streaming {
+    fn load(t: &Tensors<'_>) -> Result<Option<Self>> {
+        if t.find(name!("stream.cfg")).is_none() {
+            return Ok(None);
+        }
+        let bad = || Error::Malformed(name!("stream.cfg"), "bad chunk, left context or flags");
+        let &[c0, c1, l0, l1, flags] = t.bytes(name!("stream.cfg"))? else { return Err(bad()) };
+        let (chunk, left) = (usize::from(u16::from_le_bytes([c0, c1])), usize::from(u16::from_le_bytes([l0, l1])));
+        if chunk == 0 || !left.is_multiple_of(chunk) || flags > 7 {
+            return Err(bad());
+        }
+        Ok(Some(Self {
+            chunk,
+            left,
+            causal_conv: flags & 1 != 0,
+            causal_subsampling: flags & 2 != 0,
+            normalize: flags & 4 != 0,
+        }))
+    }
+
+    #[must_use]
+    pub const fn window(&self, i: usize, t: usize) -> (usize, usize) {
+        let c = i / self.chunk;
+        (
+            c.saturating_sub(self.left / self.chunk) * self.chunk,
+            if (c + 1) * self.chunk < t { (c + 1) * self.chunk } else { t },
+        )
+    }
+}
+
 pub struct Model<'a> {
     pub(crate) dims: Dims,
+    pub(crate) stream: Option<Streaming>,
     pub(crate) front: Frontend<'a>,
     pub(crate) sub: Subsampler<'a>,
     pub(crate) layers: ArrayVec<Layer<'a>, MAX_LAYERS>,
@@ -77,15 +119,18 @@ pub struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
-    pub fn parse(image: &'a [u8], options: Options) -> Result<Self> {
-        let ((version, raw), t) = Tensors::parse(image)?;
+    pub fn parse(image: &'a Image, options: Options) -> Result<Self> {
+        let ((version, raw), t) = Tensors::parse(image.bytes(), image.unpacked())?;
         let dims = Dims::parse(version, raw)?;
+        let stream = Streaming::load(&t)?;
+        let padding = if stream.is_some_and(|s| s.causal_subsampling) { Padding::Causal } else { Padding::Symmetric };
         Ok(Self {
             dims,
-            front: Frontend::load(&t)?,
-            sub: Subsampler::load(&t, dims.dw_channels, dims.d)?,
+            stream,
+            front: Frontend::load(&t, stream.is_none_or(|s| s.normalize))?,
+            sub: Subsampler::load(&t, dims.dw_channels, dims.d, padding)?,
             layers: (0..dims.layers)
-                .map(|i| Layer::load(&t, i, &dims, options.f32_attention))
+                .map(|i| Layer::load(&t, i, &dims, options.f32_attention, stream))
                 .collect::<Result<_>>()?,
             head: Head::load(&t, &dims, options.ctc)?,
             vocab: Vocab::load(&t, dims.vocab)?,
@@ -95,6 +140,10 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn session(&self) -> Session<'_, 'a> {
         Session::new(self)
+    }
+
+    pub fn stream(&self) -> Result<Stream<'_, 'a>> {
+        Stream::new(self)
     }
 }
 
@@ -107,6 +156,21 @@ impl fmt::Display for Model<'_> {
             self.sub.architecture(),
             self.head.kind(),
             self.layers.first().map_or("none", Layer::weight_kind),
-        )
+        )?;
+        self.stream.map_or(Ok(()), |s| write!(f, " streaming(chunk={}, left={})", s.chunk, s.left))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Streaming;
+
+    #[test]
+    fn chunked_window_sees_own_chunk_and_left_chunks() {
+        let s = Streaming { chunk: 4, left: 8, causal_conv: true, causal_subsampling: true, normalize: false };
+        assert_eq!(s.window(0, 100), (0, 4));
+        assert_eq!(s.window(5, 100), (0, 8));
+        assert_eq!(s.window(13, 100), (4, 16));
+        assert_eq!(s.window(13, 14), (4, 14));
     }
 }

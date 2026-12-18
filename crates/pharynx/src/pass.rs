@@ -115,7 +115,7 @@ impl Layout {
     fn new(m: &Model<'_>, samples: usize) -> Option<Self> {
         let mel = Some(Frontend::frames(samples)).filter(|&f| f >= 4)?;
         let enc = m.sub.frames(mel);
-        let (d, dff) = (m.dims.d, m.dims.dff);
+        let d = m.dims.d;
         let att = m.layers[0].attention();
         let (scores, attention) = att.scratch(enc);
         let (lq, ls) = att.cache_len(enc);
@@ -127,9 +127,9 @@ impl Layout {
             scores,
             cache,
             x: enc * d,
-            big: (mel * N_MEL).max(enc * dff).max(2 * enc * d).max(m.head.big(enc)),
+            big: (mel * N_MEL).max(m.layers[0].hidden(enc)).max(2 * enc * d).max(m.head.big(enc)),
             work: Work::floats(enc, d, scores).max(m.sub.scratch()).max(m.head.work()),
-            quant: (enc * dff.max(2 * d)).max(attention).max(m.sub.quant()).max(m.head.quant()),
+            quant: m.layers[0].quant(enc).max(2 * enc * d).max(attention).max(m.sub.quant()).max(m.head.quant()),
         })
     }
 }

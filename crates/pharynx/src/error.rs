@@ -25,6 +25,10 @@ pub enum Error {
     Align,
     #[error("audio longer than one hour or with non-finite samples")]
     Audio,
+    #[error(
+        "this model cannot stream: it needs a stream.cfg with causal subsampling, causal convolutions and no per-utterance feature normalization"
+    )]
+    NotStreaming,
     #[error("need a 16 kHz mono/stereo PCM16 or float32 WAV file")]
     Wav,
     #[error(transparent)]

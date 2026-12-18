@@ -20,10 +20,17 @@ pub struct Frontend<'a> {
     filters: &'a [f32],
     bands: [(usize, usize); N_MEL],
     fft: Fft,
+    normalize: bool,
+}
+
+pub struct Samples<'s> {
+    pub audio: &'s [f32],
+    pub first: usize,
+    pub total: usize,
 }
 
 impl<'a> Frontend<'a> {
-    pub fn load(t: &Tensors<'a>) -> Result<Self> {
+    pub fn load(t: &Tensors<'a>, normalize: bool) -> Result<Self> {
         let window = t.f32s(name!("fe.window"), WIN)?;
         let filters = t.f32s(name!("fe.fb"), N_MEL * N_BIN)?;
         let mut bands = [(0, 0); N_MEL];
@@ -31,26 +38,41 @@ impl<'a> Frontend<'a> {
             let nonzero = |w: &f32| w.abs() > 0.0;
             *band = f.iter().position(nonzero).zip(f.iter().rposition(nonzero)).map_or((0, 0), |(lo, hi)| (lo, hi + 1));
         });
-        Ok(Self { window, filters, bands, fft: Fft::new() })
+        Ok(Self { window, filters, bands, fft: Fft::new(), normalize })
     }
 
     pub const fn frames(samples: usize) -> usize {
         if samples < 2 { 0 } else { samples / HOP + 1 }
     }
 
-    pub fn compute(&self, audio: &[f32], mel: &mut [f32]) {
-        debug_assert_eq!(mel.len(), Self::frames(audio.len()) * N_MEL);
-        mel.par_chunks_mut(N_MEL).enumerate().for_each(|(t, row)| self.frame(audio, t, row));
-        normalize(mel);
+    pub const fn ready(samples: usize) -> usize {
+        if samples < PAD - OFFSET { 0 } else { (samples - (PAD - OFFSET)) / HOP + 1 }
     }
 
-    fn frame(&self, audio: &[f32], t: usize, row: &mut [f32]) {
+    pub const fn reach() -> usize {
+        PAD - OFFSET + 1
+    }
+
+    pub fn compute(&self, audio: &[f32], mel: &mut [f32]) {
+        debug_assert_eq!(mel.len(), Self::frames(audio.len()) * N_MEL);
+        let samples = Samples { audio, first: 0, total: audio.len() };
+        mel.par_chunks_mut(N_MEL).enumerate().for_each(|(t, row)| self.frame(&samples, t, row));
+        if self.normalize {
+            normalize(mel);
+        }
+    }
+
+    pub fn frames_into(&self, samples: &Samples<'_>, t0: usize, mel: &mut [f32]) {
+        mel.par_chunks_mut(N_MEL).enumerate().for_each(|(t, row)| self.frame(samples, t0 + t, row));
+    }
+
+    fn frame(&self, samples: &Samples<'_>, t: usize, row: &mut [f32]) {
         let mut frame = [0.0; N_FFT];
         frame[OFFSET..][..WIN]
             .iter_mut()
             .zip(self.window)
             .zip(t * HOP + OFFSET..)
-            .for_each(|((f, w), p)| *f = emphasized(audio, p) * w);
+            .for_each(|((f, w), p)| *f = emphasized(samples, p) * w);
         let power = self.fft.power(&frame);
         row.iter_mut().zip(&self.bands).zip(self.filters.as_chunks::<N_BIN>().0).for_each(|((m, &(lo, hi)), f)| {
             *m = (f[lo..hi].iter().zip(&power[lo..hi]).map(|(w, p)| w * p).sum::<f32>() + LOG_GUARD).ln();
@@ -58,14 +80,15 @@ impl<'a> Frontend<'a> {
     }
 }
 
-fn emphasized(x: &[f32], p: usize) -> f32 {
-    let last = x.len() - 1;
+fn emphasized(s: &Samples<'_>, p: usize) -> f32 {
+    let last = s.total - 1;
     let j = match p.checked_sub(PAD) {
         None => (PAD - p).min(last),
         Some(j) if j > last => (2 * last).saturating_sub(j),
         Some(j) => j,
     };
-    if j == 0 { x[0] } else { x[j] - PREEMPHASIS * x[j - 1] }
+    let x = |i: usize| s.audio[i - s.first];
+    if j == 0 { x(0) } else { x(j) - PREEMPHASIS * x(j - 1) }
 }
 
 fn normalize(mel: &mut [f32]) {

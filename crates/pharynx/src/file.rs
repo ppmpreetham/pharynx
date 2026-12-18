@@ -100,6 +100,13 @@ impl Entry {
         self.shape.get(..self.ndim as usize).filter(|d| !d.is_empty())
     }
 
+    fn int4(&self) -> Option<(usize, usize)> {
+        match (Dtype::from_raw(self.dtype), self.dims()?) {
+            (Some(Dtype::Q4), &[n, k]) => Some((n as usize, k as usize)),
+            _ => None,
+        }
+    }
+
     fn is(&self, name: &Name) -> bool {
         self.name.split(|&b| b == 0).next() == Some(name.as_bytes())
     }
@@ -111,17 +118,33 @@ pub struct Tensor<'a> {
     pub data: &'a [u8],
     pub scales: &'a [u8],
     pub group: usize,
+    pub unpacked: Option<(&'a [i8], &'a [f32])>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Unpacked<'a> {
+    pub q: &'a [i8],
+    pub s: &'a [f32],
+}
+
+pub struct Int4<'a> {
+    pub n: usize,
+    pub k: usize,
+    pub group: usize,
+    pub packed: &'a [u8],
+    pub scales: &'a [u8],
 }
 
 pub struct Tensors<'a> {
     image: &'a [u8],
     dir: &'a [Entry],
+    unpacked: Unpacked<'a>,
 }
 
 pub type Header = (u32, [u32; 16]);
 
 impl<'a> Tensors<'a> {
-    pub fn parse(image: &'a [u8]) -> Result<(Header, Self)> {
+    pub fn parse(image: &'a [u8], unpacked: Unpacked<'a>) -> Result<(Header, Self)> {
         let head = image.get(..HEADER_BYTES).filter(|h| h.starts_with(b"TSTT")).ok_or(Error::Magic)?;
         let [version, count, hp @ ..] = pod_read_unaligned::<[u32; 18]>(&head[4..]);
         if !matches!(version, 1 | 2) {
@@ -132,7 +155,7 @@ impl<'a> Tensors<'a> {
             return Err(Error::TensorCount(count));
         }
         let dir = cast(&image[HEADER_BYTES..][..count as usize * size_of::<Entry>()])?;
-        let tensors = Self { image, dir };
+        let tensors = Self { image, dir, unpacked };
         dir.iter().try_for_each(|e| tensors.check(e))?;
         Ok(((version, hp), tensors))
     }
@@ -192,15 +215,35 @@ impl<'a> Tensors<'a> {
     }
 
     pub fn find(&self, name: Name) -> Option<Tensor<'a>> {
-        self.dir.iter().find(|e| e.is(&name)).and_then(|e| {
-            Some(Tensor {
-                dtype: Dtype::from_raw(e.dtype)?,
-                dims: e.dims()?,
-                data: self.bytes_at(e.offset, e.nbytes),
-                scales: self.bytes_at(e.scale_offset, e.scale_nbytes),
+        let at = self.dir.iter().position(|e| e.is(&name))?;
+        let e = &self.dir[at];
+        Some(Tensor {
+            dtype: Dtype::from_raw(e.dtype)?,
+            dims: e.dims()?,
+            data: self.bytes_at(e.offset, e.nbytes),
+            scales: self.bytes_at(e.scale_offset, e.scale_nbytes),
+            group: e.group as usize,
+            unpacked: self.unpacked_at(at),
+        })
+    }
+
+    pub fn int4(&self) -> impl Iterator<Item = Int4<'a>> + '_ {
+        self.dir.iter().filter_map(|e| {
+            let (n, k) = e.int4()?;
+            Some(Int4 {
+                n,
+                k,
                 group: e.group as usize,
+                packed: self.bytes_at(e.offset, e.nbytes),
+                scales: self.bytes_at(e.scale_offset, e.scale_nbytes),
             })
         })
+    }
+
+    fn unpacked_at(&self, at: usize) -> Option<(&'a [i8], &'a [f32])> {
+        let (n, k) = self.dir[at].int4()?;
+        let (q0, s0) = self.dir[..at].iter().filter_map(Entry::int4).fold((0, 0), |(q, s), (n, k)| (q + n * k, s + n));
+        Some((self.unpacked.q.get(q0..q0 + n * k)?, self.unpacked.s.get(s0..s0 + n)?))
     }
 
     pub fn get(&self, name: Name) -> Result<Tensor<'a>> {

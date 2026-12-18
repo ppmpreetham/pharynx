@@ -30,6 +30,8 @@ cast_possible_wrap = "allow"
 many_single_char_names = "allow"
 similar_names = "allow"
 module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 redundant_else = "warn"
 redundant_clone = "warn"
